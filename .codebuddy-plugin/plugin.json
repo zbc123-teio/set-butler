@@ -1,0 +1,36 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "set-butler",
+  "version": "1.0.0",
+  "description": "为 AI 电影搭建分镜与镜头台账：把剧本拆成标准分镜表，跨会话管理每个镜头的状态与成片素材，并导出剪辑时间线表。",
+  "author": {
+    "name": "Set Butler Contributors"
+  },
+  "license": "MIT",
+  "keywords": [
+    "ai-film",
+    "film-making",
+    "storyboard",
+    "shot-list",
+    "breakdown",
+    "timeline",
+    "editing",
+    "分镜",
+    "剪辑表"
+  ],
+  "extensions": {
+    "ai.workbuddy": {
+      "schemaVersion": "1.0.0",
+      "display": {
+        "displayName": {
+          "zh": "片场管家",
+          "en": "Set Butler"
+        },
+        "description": {
+          "zh": "为 AI 电影搭建分镜与镜头台账：把剧本拆成标准分镜表，跨会话管理每个镜头的状态与成片素材，并导出剪辑时间线表。",
+          "en": "A production hub for AI feature films: break a script into a standard shot list, track every shot's status and final clip across sessions, and export edit-ready timeline and breakdown sheets."
+        }
+      }
+    }
+  }
+}
