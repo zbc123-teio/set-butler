@@ -3,7 +3,7 @@
 """shotctl — 片场管家命令行工具。
 
 管理 AI 电影项目：立项、拆镜导入、镜头台账（状态 / 成片素材）、检查、导出剪辑时间线表与分镜表、
-写前快照与撤销、镜号重排、项目导出 / 导入。
+写前快照与撤销、镜号重排、删镜 / 重拆归档与恢复（removed-shots.json）、项目导出 / 导入。
 只依赖 Python 3.8+ 标准库，数据保存在本地 ~/.shotctl（可用环境变量 SHOTCTL_HOME 覆盖）。
 """
 
@@ -18,6 +18,9 @@ from datetime import datetime
 from pathlib import Path
 
 SCHEMA = "set-butler.project.v1"
+EXPORT_SCHEMA = "set-butler.export.v1"
+REMOVED_SCHEMA = "set-butler.removed.v1"
+REMOVED_FILENAME = "removed-shots.json"
 HISTORY_LIMIT = 10
 STATUSES = ("待生成", "待审", "已通过", "需重抽", "暂弃")
 SPEAKER_EXEMPT = ("画外", "旁白", "OS", "VO")
@@ -124,8 +127,51 @@ def history_dir(proj):
     return Path(proj["_path"]).parent / ".history"
 
 
+def removed_path(proj):
+    return Path(proj["_path"]).parent / REMOVED_FILENAME
+
+
+def load_removed(proj):
+    """读取项目旁的 removed-shots.json：被移出镜头表的镜头原件归档。"""
+    path = removed_path(proj)
+    if not path.is_file():
+        return {"schema": REMOVED_SCHEMA, "updated": "", "entries": []}
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(doc, dict) or not isinstance(doc.get("entries"), list):
+            raise ValueError("格式异常")
+    except Exception as exc:
+        die(f"归档文件损坏，无法读取：{path}（{exc}）")
+    doc.setdefault("schema", REMOVED_SCHEMA)
+    doc.setdefault("updated", "")
+    return doc
+
+
+def save_removed(proj, doc):
+    write_json_atomic(removed_path(proj), doc)
+
+
+def archive_shots(proj, shots, operation):
+    """把要移出镜头表的镜头原样存进项目旁的 removed-shots.json，不做真删除。"""
+    if not shots:
+        return 0
+    doc = load_removed(proj)
+    stamp = now_iso()
+    for shot in shots:
+        doc["entries"].append({
+            "removed_at": stamp,
+            "operation": operation,
+            "scene": int(shot.get("scene", 1)),
+            "shot": {k: v for k, v in shot.items() if not k.startswith("_")},
+        })
+    doc["schema"] = REMOVED_SCHEMA
+    doc["updated"] = stamp
+    save_removed(proj, doc)
+    return len(shots)
+
+
 def snapshot_project(proj, label=""):
-    """写操作前把磁盘上的旧版本存进 .history/，只保留最近 HISTORY_LIMIT 份。"""
+    """写操作前把磁盘上的旧版本存进 .history/，连同 removed-shots.json 一起存，只保留最近 HISTORY_LIMIT 份。"""
     path = Path(proj["_path"])
     if not path.is_file():
         return
@@ -133,10 +179,17 @@ def snapshot_project(proj, label=""):
         previous = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return
+    removed = None
+    removed_file = removed_path(proj)
+    if removed_file.is_file():
+        try:
+            removed = json.loads(removed_file.read_text(encoding="utf-8"))
+        except Exception:
+            removed = None
     hist = history_dir(proj)
     hist.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-    write_json_atomic(hist / f"{stamp}.json", {"at": now_iso(), "label": label, "project": previous})
+    write_json_atomic(hist / f"{stamp}.json", {"at": now_iso(), "label": label, "project": previous, "removed": removed})
     files = sorted(hist.glob("*.json"))
     for old in files[:-HISTORY_LIMIT]:
         try:
@@ -145,8 +198,9 @@ def snapshot_project(proj, label=""):
             pass
 
 
-def save_project(proj, label=""):
-    snapshot_project(proj, label)
+def save_project(proj, label="", snapshot=True):
+    if snapshot:
+        snapshot_project(proj, label)
     path = Path(proj["_path"])
     clean = {k: v for k, v in proj.items() if not k.startswith("_")}
     clean["updated"] = now_iso()
@@ -378,7 +432,7 @@ def make_shot_id(scene, index):
 
 
 def sort_shots(shots):
-    shots.sort(key=lambda s: int(s.get("scene", 1)))
+    shots.sort(key=lambda s: (int(s.get("scene", 1)), shot_order_key(s)))
 
 
 def find_shot(proj, shot_id):
@@ -537,6 +591,10 @@ def cmd_info(args):
     if role_counts:
         ranked = sorted(role_counts.items(), key=lambda kv: (-kv[1], kv[0]))
         print("角色：" + "、".join(f"{name}({count} 镜)" for name, count in ranked))
+    removed_doc = load_removed(proj)
+    removed_count = len(removed_doc.get("entries", []))
+    if removed_count:
+        print(f"归档：{removed_count} 镜已移出镜头表（{REMOVED_FILENAME}；shots removed 查看，shots restore <镜号> 恢复）")
 
 
 def cmd_shot_add(args):
@@ -633,11 +691,16 @@ def cmd_shots_import(args):
         die("导入中止，未写入任何数据：\n  - " + "\n  - ".join(errors))
 
     scenes_touched = sorted({s["scene"] for s in shots})
+    scene_text = "、".join(str(s) for s in scenes_touched)
+    label = f"shots import 第 {scene_text} 场" + ("（重拆）" if args.replace_scene else "")
     removed = 0
     if args.replace_scene:
-        before = len(proj["shots"])
+        replaced = [s for s in proj["shots"] if int(s.get("scene", 1)) in scenes_touched]
+        removed = len(replaced)
+        # 先存快照，再把被换下的旧镜头原样归档到项目旁的 removed-shots.json
+        snapshot_project(proj, label)
+        archive_shots(proj, replaced, f"{label}：整场重拆移出")
         proj["shots"] = [s for s in proj["shots"] if int(s.get("scene", 1)) not in scenes_touched]
-        removed = before - len(proj["shots"])
 
     counters = {scene: max_shot_index(proj["shots"], scene) for scene in scenes_touched}
     added = []
@@ -649,8 +712,7 @@ def cmd_shots_import(args):
         proj["shots"].append(record)
         added.append(record)
     sort_shots(proj["shots"])
-    scene_text = "、".join(str(s) for s in scenes_touched)
-    save_project(proj, f"shots import 第 {scene_text} 场" + ("（重拆）" if args.replace_scene else ""))
+    save_project(proj, label, snapshot=not args.replace_scene)
 
     per_scene = []
     for scene in scenes_touched:
@@ -661,7 +723,10 @@ def cmd_shots_import(args):
         )
     print("✅ 已导入 " + "；".join(per_scene))
     if args.replace_scene:
-        print(f"   已替换原有 {removed} 镜（需要反悔可运行 undo）")
+        if removed:
+            print(f"   已移出原有 {removed} 镜：原件归档在项目旁的 {REMOVED_FILENAME}（shots removed 查看 / shots restore <镜号> 恢复 / undo 撤回）")
+        else:
+            print("   原有 0 镜被替换")
     if ignored_state:
         print(
             f"   注意：{ignored_state} 镜的 JSON 里带了 status/asset，已忽略——拆镜只登记内容，"
@@ -728,13 +793,16 @@ def cmd_shot_set(args):
 
 def cmd_shot_del(args):
     if not args.yes:
-        die("删除镜头不可恢复：请先向用户确认，确认后加 --yes 再执行。")
+        die("把镜头移出镜头表需先向用户确认，确认后加 --yes 再执行（原件会归档到 removed-shots.json，不会丢）。")
     proj = resolve_project(args.project)
     shot = find_shot(proj, args.id)
+    snapshot_project(proj, f"shot del {shot['id']}")
+    archive_shots(proj, [shot], f"shot del {shot['id']}（移出镜头表）")
     proj["shots"] = [s for s in proj["shots"] if s is not shot]
-    save_project(proj, f"shot del {shot['id']}")
-    print(f"✅ 已删除 {shot['id']}（{shot.get('action', '')[:24]}）")
-    print("   需要反悔可运行 undo；若要让该场镜号连续，再运行 shots renumber --scene " + str(int(shot.get("scene", 1))))
+    save_project(proj, snapshot=False)
+    print(f"✅ 已把 {shot['id']} 移出镜头表（{shot.get('action', '')[:24]}）")
+    print(f"   原件已归档到项目旁的 {REMOVED_FILENAME}：shots removed 查看 / shots restore {shot['id']} 恢复 / undo 撤回")
+    print("   若要让该场镜号连续，再运行 shots renumber --scene " + str(int(shot.get("scene", 1))))
 
 
 def cmd_shots_list(args):
@@ -836,6 +904,16 @@ def cmd_undo(args):
         die(f"最近一份快照损坏，无法撤销：{target}（{exc}）")
     restored["updated"] = now_iso()
     write_json_atomic(Path(proj["_path"]), restored)
+    if "removed" in record:
+        # 归档文件也跟随回滚，避免撤销后 removed-shots.json 里留下重复条目
+        archive_path = removed_path(proj)
+        if isinstance(record["removed"], dict):
+            write_json_atomic(archive_path, record["removed"])
+        elif archive_path.exists():
+            try:
+                archive_path.unlink()
+            except OSError:
+                pass
     try:
         target.unlink()
     except OSError:
@@ -881,19 +959,99 @@ def cmd_shots_renumber(args):
     print("   （如 finals/S01-04_take2.mp4），请核对后用 shot set <镜号> --asset <新文件名> 更新。")
 
 
+def cmd_shots_removed(args):
+    proj = resolve_project(args.project)
+    doc = load_removed(proj)
+    entries = list(doc.get("entries", []))
+    if not entries:
+        print(f"归档里是空的（删镜或整场重拆移出的镜头会原样存到项目旁的 {REMOVED_FILENAME}）。")
+        return
+    if args.json:
+        print(json.dumps(doc, ensure_ascii=False, indent=2))
+        return
+    headers = ["镜号", "场", "景别", "运镜", "时长", "状态", "移出原因", "移出时间", "画面"]
+    rows = []
+    for entry in reversed(entries):
+        shot = entry.get("shot") or {}
+        rows.append([
+            shot.get("id", ""),
+            shot.get("scene", ""),
+            shot.get("size", ""),
+            shot.get("camera", ""),
+            f"{float(shot.get('duration', 0) or 0):g}s",
+            shot.get("status", ""),
+            entry.get("operation", ""),
+            str(entry.get("removed_at", "")).replace("T", " ")[:19],
+            md_cell(shot.get("action", ""), 24),
+        ])
+    print(md_table(headers, rows))
+    print(f"\n归档共 {len(entries)} 镜（{removed_path(proj)}）")
+    print("用 shots restore <镜号> 恢复最近一条同镜号记录。")
+
+
+def cmd_shots_restore(args):
+    proj = resolve_project(args.project)
+    doc = load_removed(proj)
+    wanted = str(args.id).strip().upper()
+    matches = [e for e in doc["entries"] if str((e.get("shot") or {}).get("id", "")).upper() == wanted]
+    if not matches:
+        die(f"归档里没有镜号「{args.id}」。用 shots removed 查看已归档镜头。")
+    entry = matches[-1]
+    raw_shot = entry.get("shot") if isinstance(entry.get("shot"), dict) else None
+    if not raw_shot or not str(raw_shot.get("id", "")).strip():
+        die("这条归档记录不完整（缺少镜头内容或镜号），无法恢复。")
+    shot = normalize_shot(raw_shot, default_scene=to_scene(raw_shot.get("scene"), 1))
+    shot["status"] = raw_shot.get("status") if raw_shot.get("status") in STATUSES else DEFAULT_STATUS
+    shot["asset"] = str(raw_shot.get("asset", "") or "").strip()
+    shot["scene"] = to_scene(raw_shot.get("scene"), 1)
+    original_id = str(raw_shot.get("id", "")).strip()
+    scene = shot["scene"]
+    existing = {str(s.get("id", "")).upper() for s in proj["shots"]}
+    new_id = original_id
+    note = ""
+    if original_id.upper() in existing:
+        index = max_shot_index(proj["shots"], scene) + 1
+        candidate = make_shot_id(scene, index)
+        while candidate.upper() in existing:
+            index += 1
+            candidate = make_shot_id(scene, index)
+        new_id = candidate
+        note = f"（原镜号 {original_id} 已被占用，改挂为 {new_id}）"
+    snapshot_project(proj, f"shots restore {new_id}")
+    doc["entries"].remove(entry)
+    doc["updated"] = now_iso()
+    save_removed(proj, doc)
+    record = {"id": new_id, **shot}
+    proj["shots"].append(record)
+    sort_shots(proj["shots"])
+    save_project(proj, snapshot=False)
+    print(f"✅ 已从归档恢复 {describe_shot(record)}{note}")
+    if record["status"] == "已通过" and not record.get("asset"):
+        print("   提示：状态是「已通过」但归档里没有素材名，可用 shot set " + new_id + " --asset <文件名> 补登。")
+
+
 def cmd_project_export(args):
     proj = resolve_project(args.project)
-    clean = {k: v for k, v in proj.items() if not k.startswith("_")}
-    text = json.dumps(clean, ensure_ascii=False, indent=2) + "\n"
+    legacy = {k: v for k, v in proj.items() if not k.startswith("_")}
+    removed_doc = load_removed(proj)
+    payload = {
+        "schema": EXPORT_SCHEMA,
+        "exported_at": now_iso(),
+        "project": legacy,
+        "removed": removed_doc,
+    }
+    text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
     if not args.out:
         sys.stdout.write(text)
         return
     out = Path(args.out).expanduser().resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(text, encoding="utf-8")
-    stats = project_stats(clean)
-    print(f"✅ 已导出项目《{clean.get('name', '')}》：{out}")
-    print(f"   {stats['count']} 镜 · 总时长 {duration_text(stats['total'])}；对方用 project import \"{out}\" 导入")
+    stats = project_stats(legacy)
+    archived = len(removed_doc.get("entries", []))
+    print(f"✅ 已导出项目《{legacy.get('name', '')}》：{out}")
+    tail = f"，另含 {archived} 镜归档（removed-shots.json）" if archived else ""
+    print(f"   {stats['count']} 镜 · 总时长 {duration_text(stats['total'])}{tail}；对方用 project import \"{out}\" 导入")
 
 
 def cmd_project_import(args):
@@ -907,6 +1065,11 @@ def cmd_project_import(args):
     src = data.get("project") if isinstance(data, dict) and isinstance(data.get("project"), dict) else data
     if not isinstance(src, dict) or src.get("schema") != SCHEMA:
         die("不是片场管家导出的项目文件（缺少 schema = set-butler.project.v1）。")
+    removed_src = None
+    if isinstance(data, dict) and data.get("schema") == EXPORT_SCHEMA:
+        raw_removed = data.get("removed")
+        if isinstance(raw_removed, dict) and isinstance(raw_removed.get("entries"), list):
+            removed_src = [e for e in raw_removed["entries"] if isinstance(e, dict) and isinstance(e.get("shot"), dict)]
     raw_shots = src.get("shots", [])
     if not isinstance(raw_shots, list):
         die("项目文件里的 shots 不是列表。")
@@ -994,11 +1157,18 @@ def cmd_project_import(args):
     }
     reg["active"] = slug
     save_registry(reg)
+    if removed_src:
+        write_json_atomic(
+            project_dir / REMOVED_FILENAME,
+            {"schema": REMOVED_SCHEMA, "updated": stamp, "entries": list(removed_src)},
+        )
     stats = project_stats(proj)
     print(f"✅ 已导入项目《{name}》（slug：{slug}）并设为当前项目")
     print(f"   项目文件：{project_path.resolve()}")
     counts = " · ".join(f"{status} {stats['status'].get(status, 0)}" for status in STATUSES)
     print(f"   {stats['count']} 镜 · 总时长 {duration_text(stats['total'])}；{counts}")
+    if removed_src:
+        print(f"   同时带入 {len(removed_src)} 镜归档（{REMOVED_FILENAME}；shots removed 查看）")
     if changed_ids:
         shown = "、".join(changed_ids[:5]) + (" …" if len(changed_ids) > 5 else "")
         print(f"   有 {len(changed_ids)} 镜的镜号无效或重复，已重新编号：{shown}")
@@ -1254,7 +1424,15 @@ def build_parser():
     p.add_argument("--dry-run", action="store_true", help="只看将要怎么改，不写入")
     p.set_defaults(func=cmd_shots_renumber)
 
-    p = shots_sub.add_parser("import", help="从 JSON 文件导入某一场的分镜")
+    p = shots_sub.add_parser("removed", help="查看归档里已移出镜头表的镜头（removed-shots.json）")
+    p.add_argument("--json", action="store_true", help="输出归档文件完整 JSON")
+    p.set_defaults(func=cmd_shots_removed)
+
+    p = shots_sub.add_parser("restore", help="把归档里的镜头恢复到镜头表")
+    p.add_argument("id", help="归档里的镜号，如 S01-02")
+    p.set_defaults(func=cmd_shots_restore)
+
+    p = shots_sub.add_parser("import", help="从 JSON 文件导入某一场的分镜（--replace-scene 时旧镜头会归档）")
     p.add_argument("--file", required=True, help="分镜 JSON 文件（- 表示从标准输入读）")
     p.add_argument("--scene", type=int, help="场次（JSON 里带 scene 时可省略）")
     p.add_argument("--replace-scene", action="store_true", help="替换该场已有镜头（重拆时用）")
@@ -1296,9 +1474,9 @@ def build_parser():
     p.add_argument("--status", choices=list(STATUSES), help="状态")
     p.set_defaults(func=cmd_shot_set)
 
-    p = shot_sub.add_parser("del", help="删除单个镜头（需 --yes）")
+    p = shot_sub.add_parser("del", help="把镜头移出镜头表（原件归档到 removed-shots.json，需 --yes）")
     p.add_argument("id", help="镜号")
-    p.add_argument("--yes", action="store_true", help="确认删除")
+    p.add_argument("--yes", action="store_true", help="确认移出（原件仍会归档，可用 shots restore 恢复）")
     p.set_defaults(func=cmd_shot_del)
 
     p = sub.add_parser("status", help="推进镜头状态 / 登记成片素材")
