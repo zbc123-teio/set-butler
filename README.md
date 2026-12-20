@@ -4,7 +4,9 @@
 
 - 把剧本 / 大纲 / 一场戏拆成标准分镜表（镜号、景别、运镜、时长、画面、对白、音效、转场）
 - 跨会话记录每个镜头的状态（待生成 → 待审 → 已通过 / 需重抽 / 暂弃）与采用的成片素材
+- 按角色或场景筛镜头、检查全片角色名 / 场景名写法是否统一
 - 一键导出剪辑时间线表（含入点 / 出点时间码）和完整分镜表，支持 Markdown 与 CSV
+- 每次写操作前自动快照，误删、误重拆可 `undo` 回退；整个项目可导出成一个 JSON 文件迁移或备份
 
 插件刻意保持精简：不写提示词、不调用生成工具、不联网、无连接器、不需要授权。
 
@@ -43,27 +45,52 @@ python <shotctl> info
 python <shotctl> shots list --scene 1 --brief
 python <shotctl> shots list --pending --brief
 
-# 4. 改镜 / 加镜
+# 4. 筛选：按场、状态、角色、场景
+python <shotctl> shots list --scene 1 --char 沈默 --brief
+python <shotctl> shots list --loc 老屋堂屋 --brief
+
+# 5. 改镜 / 加镜
 python <shotctl> shot set S01-03 --dur 4.5 --camera 缓推 --dialogue "沈默：……"
 python <shotctl> shot add --scene 2 --size 近景 --dur 3 --action "……"
 
-# 5. 推进状态、登记成片素材
+# 6. 删除、撤销、重排镜号
+python <shotctl> shot del S01-03 --yes
+python <shotctl> undo                                  # 反悔：撤回上一步（最多 10 步）
+python <shotctl> shots renumber --scene 1 --dry-run    # 删镜后补回连续镜号，先看映射
+python <shotctl> shots renumber --scene 1
+
+# 7. 推进状态、登记成片素材
 python <shotctl> status S02-01 已通过 --asset "finals/S02-01_take3.mp4"
 python <shotctl> status S02-03 暂弃
 
-# 6. 检查与导出
+# 8. 检查与导出
 python <shotctl> check
 python <shotctl> export timeline --out "剪辑表.md"
 python <shotctl> export timeline --out "粗剪表.csv" --only-approved
 python <shotctl> export board --out "分镜表.md"
+
+# 9. 备份 / 迁移整个项目
+python <shotctl> project export --out "归途-项目.json"
+python <shotctl> project import "归途-项目.json" --name "归途" --slug guitu-copy
 ```
+
+> 拆镜 JSON（`shots import`）里只写画面内容；写了 `status` / `asset` 会被忽略并提示，状态与素材一律在出片后用 `status` 登记。
 
 ## 数据放在哪
 
 - 项目文件：`~/.shotctl/projects/<slug>/project.json`（`init --dir <父目录>` 可改到指定目录的 `<slug>/project.json`）
+- 快照：项目目录下 `.history/`，每次写操作前自动保存旧版本，保留最近 10 份，`undo` 用
 - 项目索引与当前项目：`~/.shotctl/registry.json`
 - 环境变量 `SHOTCTL_HOME` 可整体替换 `~/.shotctl`；`SHOTCTL_PROJECT` 可指定默认项目。
 - 多个项目用 `list` 查看、`use <slug>` 切换，或在任意命令后加 `--project <slug>`。
+
+## `check` 会检查什么
+
+- 超长镜头（> 10 秒）、过短镜头（< 1 秒）、缺少画面内容、镜号重复
+- 状态是「已通过」或「待审」却没登记素材
+- 跨镜一致性：角色名 / 场景名疑似有两种写法（如「沈默」和「沈默（男主）」、「堂屋」和「老屋堂屋」）；对白说话人不在本镜 `chars` 里（画外音请用「画外」）
+
+这些只是提醒，不会自动改数据。
 
 ## 状态说明
 

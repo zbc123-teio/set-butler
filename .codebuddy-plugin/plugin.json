@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "set-butler",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "为 AI 电影搭建分镜与镜头台账：把剧本拆成标准分镜表，跨会话管理每个镜头的状态与成片素材，并导出剪辑时间线表。",
   "author": {
     "name": "Set Butler Contributors"

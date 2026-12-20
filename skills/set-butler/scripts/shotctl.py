@@ -2,7 +2,8 @@
 # -*- coding: utf-8 -*-
 """shotctl — 片场管家命令行工具。
 
-管理 AI 电影项目：立项、拆镜导入、镜头台账（状态 / 成片素材）、检查、导出剪辑时间线表与分镜表。
+管理 AI 电影项目：立项、拆镜导入、镜头台账（状态 / 成片素材）、检查、导出剪辑时间线表与分镜表、
+写前快照与撤销、镜号重排、项目导出 / 导入。
 只依赖 Python 3.8+ 标准库，数据保存在本地 ~/.shotctl（可用环境变量 SHOTCTL_HOME 覆盖）。
 """
 
@@ -17,7 +18,9 @@ from datetime import datetime
 from pathlib import Path
 
 SCHEMA = "set-butler.project.v1"
+HISTORY_LIMIT = 10
 STATUSES = ("待生成", "待审", "已通过", "需重抽", "暂弃")
+SPEAKER_EXEMPT = ("画外", "旁白", "OS", "VO")
 PENDING_STATUSES = ("待生成", "待审", "需重抽")
 DEFAULT_STATUS = "待生成"
 DEFAULT_TRANSITION = "硬切"
@@ -117,7 +120,33 @@ def load_project(path):
     return data
 
 
-def save_project(proj):
+def history_dir(proj):
+    return Path(proj["_path"]).parent / ".history"
+
+
+def snapshot_project(proj, label=""):
+    """写操作前把磁盘上的旧版本存进 .history/，只保留最近 HISTORY_LIMIT 份。"""
+    path = Path(proj["_path"])
+    if not path.is_file():
+        return
+    try:
+        previous = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return
+    hist = history_dir(proj)
+    hist.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    write_json_atomic(hist / f"{stamp}.json", {"at": now_iso(), "label": label, "project": previous})
+    files = sorted(hist.glob("*.json"))
+    for old in files[:-HISTORY_LIMIT]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+
+
+def save_project(proj, label=""):
+    snapshot_project(proj, label)
     path = Path(proj["_path"])
     clean = {k: v for k, v in proj.items() if not k.startswith("_")}
     clean["updated"] = now_iso()
@@ -278,7 +307,7 @@ def pick(raw, field, default=None):
     return default
 
 
-def normalize_shot(raw, default_scene=1, errors=None):
+def normalize_shot(raw, default_scene=1, errors=None, ignore_state=False):
     errs = errors if errors is not None else []
     if not isinstance(raw, dict):
         errs.append("每个镜头必须是 JSON 对象")
@@ -302,10 +331,15 @@ def normalize_shot(raw, default_scene=1, errors=None):
         errs.append(f"时长无效：{dur_raw!r}（应为大于 0 的秒数）")
         duration = DEFAULT_DURATION
 
-    status = str(pick(raw, "status", DEFAULT_STATUS) or DEFAULT_STATUS).strip()
-    if status not in STATUSES:
-        errs.append(f"未知状态「{status}」，可选：{'、'.join(STATUSES)}")
+    if ignore_state:
         status = DEFAULT_STATUS
+        asset = ""
+    else:
+        status = str(pick(raw, "status", DEFAULT_STATUS) or DEFAULT_STATUS).strip()
+        if status not in STATUSES:
+            errs.append(f"未知状态「{status}」，可选：{'、'.join(STATUSES)}")
+            status = DEFAULT_STATUS
+        asset = str(pick(raw, "asset", "") or "").strip()
 
     return {
         "scene": scene,
@@ -319,9 +353,14 @@ def normalize_shot(raw, default_scene=1, errors=None):
         "sfx": str(pick(raw, "sfx", "") or "").strip(),
         "transition": str(pick(raw, "transition", "") or "").strip() or DEFAULT_TRANSITION,
         "status": status,
-        "asset": str(pick(raw, "asset", "") or "").strip(),
+        "asset": asset,
         "note": str(pick(raw, "note", "") or "").strip(),
     }
+
+
+def shot_order_key(shot):
+    match = re.search(r"-(\d+)$", str(shot.get("id", "")))
+    return (int(match.group(1)) if match else 10 ** 6, str(shot.get("id", "")))
 
 
 def max_shot_index(shots, scene):
@@ -529,7 +568,7 @@ def cmd_shot_add(args):
     shot = {"id": make_shot_id(shot["scene"], index), **shot}
     proj["shots"].append(shot)
     sort_shots(proj["shots"])
-    save_project(proj)
+    save_project(proj, f"shot add {shot['id']}")
     print(f"✅ 已添加 {describe_shot(shot)}")
     print(f"   画面：{shot['action']}")
     if shot["dialogue"]:
@@ -577,9 +616,13 @@ def cmd_shots_import(args):
 
     errors = []
     shots = []
+    ignored_state = 0
     for idx, raw in enumerate(items, 1):
         errs = []
-        shot = normalize_shot(raw, default_scene=default_scene, errors=errs)
+        if isinstance(raw, dict):
+            if pick(raw, "status", None) not in (None, "") or pick(raw, "asset", None) not in (None, ""):
+                ignored_state += 1
+        shot = normalize_shot(raw, default_scene=default_scene, errors=errs, ignore_state=True)
         if shot is not None and not shot["action"]:
             errs.append("缺少画面内容（action）")
         for err in errs:
@@ -606,7 +649,8 @@ def cmd_shots_import(args):
         proj["shots"].append(record)
         added.append(record)
     sort_shots(proj["shots"])
-    save_project(proj)
+    scene_text = "、".join(str(s) for s in scenes_touched)
+    save_project(proj, f"shots import 第 {scene_text} 场" + ("（重拆）" if args.replace_scene else ""))
 
     per_scene = []
     for scene in scenes_touched:
@@ -617,7 +661,12 @@ def cmd_shots_import(args):
         )
     print("✅ 已导入 " + "；".join(per_scene))
     if args.replace_scene:
-        print(f"   已替换原有 {removed} 镜")
+        print(f"   已替换原有 {removed} 镜（需要反悔可运行 undo）")
+    if ignored_state:
+        print(
+            f"   注意：{ignored_state} 镜的 JSON 里带了 status/asset，已忽略——拆镜只登记内容，"
+            "状态和素材请用 status / shot set 登记"
+        )
     stats = project_stats(proj)
     print(f"   项目合计：{stats['count']} 镜 / {duration_text(stats['total'])}")
 
@@ -671,7 +720,7 @@ def cmd_shot_set(args):
     if not changed:
         print("没有传入要修改的字段。可用 --help 查看 shot set 支持的字段。")
         return
-    save_project(proj)
+    save_project(proj, f"shot set {shot['id']}")
     print(f"✅ 已更新 {shot['id']}：" + "；".join(changed))
     if shot["status"] == "已通过" and not shot.get("asset"):
         print("   提示：已通过但未登记成片素材，可加 --asset <文件名> 方便剪辑表对账。")
@@ -683,8 +732,9 @@ def cmd_shot_del(args):
     proj = resolve_project(args.project)
     shot = find_shot(proj, args.id)
     proj["shots"] = [s for s in proj["shots"] if s is not shot]
-    save_project(proj)
+    save_project(proj, f"shot del {shot['id']}")
     print(f"✅ 已删除 {shot['id']}（{shot.get('action', '')[:24]}）")
+    print("   需要反悔可运行 undo；若要让该场镜号连续，再运行 shots renumber --scene " + str(int(shot.get("scene", 1))))
 
 
 def cmd_shots_list(args):
@@ -697,6 +747,12 @@ def cmd_shots_list(args):
         shots = [s for s in shots if s.get("status") in wanted]
     if args.pending:
         shots = [s for s in shots if s.get("status") in PENDING_STATUSES]
+    if args.char:
+        wanted_char = args.char.strip()
+        shots = [s for s in shots if wanted_char in [str(n).strip() for n in (s.get("chars") or [])]]
+    if args.loc:
+        wanted_loc = args.loc.strip()
+        shots = [s for s in shots if str(s.get("loc", "")).strip() == wanted_loc]
     if not shots:
         print("没有符合条件的镜头。")
         return
@@ -754,7 +810,7 @@ def cmd_status(args):
         shot["status"] = args.to
     if args.asset is not None:
         shot["asset"] = args.asset.strip()
-    save_project(proj)
+    save_project(proj, f"status {shot['id']} → {shot['status']}")
     if args.to is not None and args.to != old:
         print(f"✅ {shot['id']}：{old} → {shot['status']}")
     else:
@@ -762,6 +818,214 @@ def cmd_status(args):
     print("   " + describe_shot(shot))
     if shot["status"] == "已通过" and not shot.get("asset"):
         print("   提示：已通过但未登记成片素材，加 --asset <文件名> 方便剪辑表对账。")
+
+
+def cmd_undo(args):
+    proj = resolve_project(args.project)
+    hist = history_dir(proj)
+    files = sorted(hist.glob("*.json")) if hist.is_dir() else []
+    if not files:
+        die("没有可撤销的操作（这个项目还没有历史快照；undo 只能撤销建项目之后的写操作）。")
+    target = files[-1]
+    try:
+        record = json.loads(target.read_text(encoding="utf-8"))
+        restored = record["project"]
+        if not isinstance(restored, dict) or restored.get("schema") != SCHEMA:
+            raise ValueError("快照内容不是有效项目")
+    except Exception as exc:
+        die(f"最近一份快照损坏，无法撤销：{target}（{exc}）")
+    restored["updated"] = now_iso()
+    write_json_atomic(Path(proj["_path"]), restored)
+    try:
+        target.unlink()
+    except OSError:
+        pass
+    stats = project_stats(restored)
+    at = str(record.get("at", "")).replace("T", " ")[:19]
+    print(f"✅ 已撤销「{record.get('label') or '上一次操作'}」，项目回到 {at} 的状态")
+    print(f"   现在：{stats['count']} 镜 · 总时长 {duration_text(stats['total'])}；还能继续撤销 {len(files) - 1} 步")
+
+
+def cmd_shots_renumber(args):
+    proj = resolve_project(args.project)
+    if not proj["shots"]:
+        die("项目里还没有镜头。")
+    if args.scene is not None:
+        scenes = [args.scene]
+        if not any(int(s.get("scene", 1)) == args.scene for s in proj["shots"]):
+            die(f"第 {args.scene} 场没有镜头。")
+    else:
+        scenes = sorted({int(s.get("scene", 1)) for s in proj["shots"]})
+    changes = []
+    for scene in scenes:
+        scene_shots = [s for s in proj["shots"] if int(s.get("scene", 1)) == scene]
+        scene_shots.sort(key=shot_order_key)
+        for index, shot in enumerate(scene_shots, 1):
+            new_id = make_shot_id(scene, index)
+            old_id = str(shot.get("id", "?"))
+            if old_id != new_id:
+                changes.append((old_id, new_id))
+                shot["id"] = new_id
+    if not changes:
+        print("镜号本来就是连续的，无需重排。")
+        return
+    print(("将" if args.dry_run else "已") + f"重排 {len(changes)} 个镜号：")
+    for old_id, new_id in changes:
+        print(f"  {old_id} → {new_id}")
+    if args.dry_run:
+        print("（--dry-run，未写入；去掉 --dry-run 才会生效）")
+        return
+    sort_shots(proj["shots"])
+    save_project(proj, f"shots renumber 第 {'、'.join(str(s) for s in scenes)} 场")
+    print("✅ 镜号已重排。已登记素材不会自动改名：若 asset 文件名里带旧镜号")
+    print("   （如 finals/S01-04_take2.mp4），请核对后用 shot set <镜号> --asset <新文件名> 更新。")
+
+
+def cmd_project_export(args):
+    proj = resolve_project(args.project)
+    clean = {k: v for k, v in proj.items() if not k.startswith("_")}
+    text = json.dumps(clean, ensure_ascii=False, indent=2) + "\n"
+    if not args.out:
+        sys.stdout.write(text)
+        return
+    out = Path(args.out).expanduser().resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(text, encoding="utf-8")
+    stats = project_stats(clean)
+    print(f"✅ 已导出项目《{clean.get('name', '')}》：{out}")
+    print(f"   {stats['count']} 镜 · 总时长 {duration_text(stats['total'])}；对方用 project import \"{out}\" 导入")
+
+
+def cmd_project_import(args):
+    path = Path(args.file).expanduser()
+    if not path.is_file():
+        die(f"找不到项目文件：{path}")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception as exc:
+        die(f"文件无法读取：{path}（{exc}）")
+    src = data.get("project") if isinstance(data, dict) and isinstance(data.get("project"), dict) else data
+    if not isinstance(src, dict) or src.get("schema") != SCHEMA:
+        die("不是片场管家导出的项目文件（缺少 schema = set-butler.project.v1）。")
+    raw_shots = src.get("shots", [])
+    if not isinstance(raw_shots, list):
+        die("项目文件里的 shots 不是列表。")
+    name = (args.name or str(src.get("name", "") or "")).strip()
+    if not name:
+        die("项目文件里没有片名，请用 --name 指定。")
+    slug = make_slug(name, args.slug)
+    if not slug:
+        die("--slug 去掉非法字符后为空，请换一个目录名。")
+    reg = load_registry()
+    if slug in reg["projects"]:
+        die(f"已有同名项目「{slug}」；用 --slug <新目录名> 换一个，或在原项目上继续操作。")
+
+    src_meta = src.get("meta") if isinstance(src.get("meta"), dict) else {}
+    meta = dict(src_meta)
+    meta.setdefault("format", "")
+    meta.setdefault("aspect", "2.39:1")
+    try:
+        fps = int(meta.get("fps", 24) or 24)
+        if fps <= 0:
+            raise ValueError
+    except Exception:
+        fps = 24
+    meta["fps"] = fps
+    meta.setdefault("logline", "")
+    meta.setdefault("style", "")
+
+    errors = []
+    shots = []
+    used_ids = set()
+    changed_ids = []
+    counters = {}
+    for idx, raw in enumerate(raw_shots, 1):
+        if not isinstance(raw, dict):
+            errors.append(f"第 {idx} 个镜头不是 JSON 对象")
+            continue
+        errs = []
+        shot = normalize_shot(raw, default_scene=to_scene(raw.get("scene"), 1), errors=errs)
+        if errs:
+            for err in errs:
+                errors.append(f"第 {idx} 个镜头：{err}")
+            continue
+        scene = shot["scene"]
+        raw_id = str(raw.get("id", "") or "").strip()
+        if re.match(r"^S\d{2,}-\d{2,}$", raw_id) and raw_id not in used_ids:
+            shot_id = raw_id
+            counters[scene] = max(counters.get(scene, 0), int(raw_id.rsplit("-", 1)[1]))
+        else:
+            counters[scene] = counters.get(scene, 0) + 1
+            shot_id = make_shot_id(scene, counters[scene])
+            while shot_id in used_ids:
+                counters[scene] += 1
+                shot_id = make_shot_id(scene, counters[scene])
+            changed_ids.append(f"第 {idx} 个（{raw_id or '无镜号'} → {shot_id}）")
+        used_ids.add(shot_id)
+        shots.append({"id": shot_id, **shot})
+    if errors:
+        die("导入中止，未写入任何数据：\n  - " + "\n  - ".join(errors))
+    sort_shots(shots)
+
+    stamp = now_iso()
+    if args.dir:
+        project_dir = Path(args.dir).expanduser().resolve() / slug
+    else:
+        project_dir = data_home() / "projects" / slug
+    project_path = project_dir / "project.json"
+    if project_path.exists():
+        die(f"项目目录已存在：{project_dir}；用 --slug 换一个。")
+    proj = {
+        "schema": SCHEMA,
+        "name": name,
+        "slug": slug,
+        "created": str(src.get("created", "") or stamp),
+        "updated": stamp,
+        "meta": meta,
+        "shots": shots,
+    }
+    write_json_atomic(project_path, proj)
+    reg["projects"][slug] = {
+        "name": name,
+        "slug": slug,
+        "path": str(project_path.resolve()),
+        "created": proj["created"],
+        "updated": stamp,
+    }
+    reg["active"] = slug
+    save_registry(reg)
+    stats = project_stats(proj)
+    print(f"✅ 已导入项目《{name}》（slug：{slug}）并设为当前项目")
+    print(f"   项目文件：{project_path.resolve()}")
+    counts = " · ".join(f"{status} {stats['status'].get(status, 0)}" for status in STATUSES)
+    print(f"   {stats['count']} 镜 · 总时长 {duration_text(stats['total'])}；{counts}")
+    if changed_ids:
+        shown = "、".join(changed_ids[:5]) + (" …" if len(changed_ids) > 5 else "")
+        print(f"   有 {len(changed_ids)} 镜的镜号无效或重复，已重新编号：{shown}")
+
+
+def normalize_token(name):
+    text = str(name or "").strip()
+    text = re.sub(r"[（(][^）)]*[）)]", "", text)
+    text = re.sub(r"[\s·・,，。.、!！?？:：'\"“”‘’\-—_]+", "", text)
+    return text
+
+
+def suspected_variants(names):
+    """在一组名称里找疑似同一对象的多种写法：归一化后相同或互为包含。"""
+    pairs = []
+    items = sorted(set(names), key=lambda n: (len(n), n))
+    for i, name in enumerate(items):
+        norm = normalize_token(name)
+        if not norm:
+            continue
+        for other in items[i + 1:]:
+            other_norm = normalize_token(other)
+            if not other_norm:
+                continue
+            if norm == other_norm or norm in other_norm or other_norm in norm:
+                pairs.append((name, other))
+    return pairs
 
 
 def cmd_check(args):
@@ -773,6 +1037,8 @@ def cmd_check(args):
         print("⚠️ 项目里还没有镜头。先导入分镜：shots import --file <分镜.json> --scene 1")
         return
     seen = set()
+    name_counts = {}
+    loc_counts = {}
     for shot in shots:
         sid = shot.get("id", "?")
         if sid in seen:
@@ -790,6 +1056,28 @@ def cmd_check(args):
             warnings.append(f"{sid} 状态是「已通过」但未登记成片素材（--asset）")
         if shot.get("status") == "待审" and not shot.get("asset"):
             warnings.append(f"{sid} 状态是「待审」但未登记待审素材（--asset）")
+
+        names = {str(n).strip() for n in (shot.get("chars", []) or []) if str(n).strip()}
+        speakers = set()
+        for item in shot.get("dialogue", []) or []:
+            speaker = str(item.get("speaker", "") or "").strip()
+            if not speaker or speaker in SPEAKER_EXEMPT:
+                continue
+            speakers.add(speaker)
+            if speaker not in names:
+                have = "、".join(sorted(names)) or "空"
+                warnings.append(f"{sid} 对白说话人「{speaker}」不在本镜 chars（{have}）里：是画外音就改用「画外」，否则补挂角色")
+        for name in names | speakers:
+            name_counts[name] = name_counts.get(name, 0) + 1
+        loc = str(shot.get("loc", "") or "").strip()
+        if loc:
+            loc_counts[loc] = loc_counts.get(loc, 0) + 1
+
+    for a, b in suspected_variants(name_counts):
+        warnings.append(f"角色名疑似两种写法：「{a}」{name_counts[a]} 镜 与 「{b}」{name_counts[b]} 镜，建议全片统一")
+    for a, b in suspected_variants(loc_counts):
+        warnings.append(f"场景名疑似两种写法：「{a}」{loc_counts[a]} 镜 与 「{b}」{loc_counts[b]} 镜，建议全片统一")
+
     stats = project_stats(proj)
     print(f"检查完成：{stats['count']} 镜 · {fmt_sec(stats['total'])} · {fps} fps")
     if warnings:
@@ -955,9 +1243,16 @@ def build_parser():
     p.add_argument("--scene", type=int, help="只看某一场")
     p.add_argument("--status", action="append", choices=list(STATUSES), help="只看某状态，可重复")
     p.add_argument("--pending", action="store_true", help="只看未完成：待生成 / 待审 / 需重抽")
+    p.add_argument("--char", help="只看含某角色的镜头，如 --char 沈默")
+    p.add_argument("--loc", help="只看某场景的镜头，如 --loc 老屋堂屋")
     p.add_argument("--brief", action="store_true", help="精简列：镜号/场/景别/运镜/时长/状态/画面")
     p.add_argument("--json", action="store_true", help="输出 JSON（完整字段）")
     p.set_defaults(func=cmd_shots_list)
+
+    p = shots_sub.add_parser("renumber", help="重排镜号（删镜后补回连续编号）")
+    p.add_argument("--scene", type=int, help="只重排某一场（缺省为全部场次）")
+    p.add_argument("--dry-run", action="store_true", help="只看将要怎么改，不写入")
+    p.set_defaults(func=cmd_shots_renumber)
 
     p = shots_sub.add_parser("import", help="从 JSON 文件导入某一场的分镜")
     p.add_argument("--file", required=True, help="分镜 JSON 文件（- 表示从标准输入读）")
@@ -1012,8 +1307,26 @@ def build_parser():
     p.add_argument("--asset", help="成片素材文件名")
     p.set_defaults(func=cmd_status)
 
-    p = sub.add_parser("check", help="检查台账完整性并给出提醒")
+    p = sub.add_parser("check", help="检查台账完整性、跨镜一致性并给出提醒")
     p.set_defaults(func=cmd_check)
+
+    p = sub.add_parser("undo", help="撤销上一次写操作（回滚一份快照，最多 10 步）")
+    p.set_defaults(func=cmd_undo)
+
+    project = sub.add_parser("project", help="项目迁移：导出 / 导入整个项目")
+    project_sub = project.add_subparsers(dest="project_cmd", metavar="<子命令>")
+    project_sub.required = True
+
+    p = project_sub.add_parser("export", help="把整个项目导出成一个 JSON 文件（备份 / 交给搭档）")
+    p.add_argument("--out", help="输出文件（缺省打印到标准输出）")
+    p.set_defaults(func=cmd_project_export)
+
+    p = project_sub.add_parser("import", help="从导出的 JSON 文件导入为一个新项目")
+    p.add_argument("file", help="导出的项目 JSON 文件")
+    p.add_argument("--name", help="新项目片名（缺省用文件里的片名）")
+    p.add_argument("--slug", help="项目目录名（缺省由片名生成）")
+    p.add_argument("--dir", help="项目存放的父目录（缺省 ~/.shotctl/projects/<slug>）")
+    p.set_defaults(func=cmd_project_import)
 
     p = sub.add_parser("export", help="导出剪辑时间线表 / 分镜表")
     p.add_argument("kind", choices=["timeline", "board"], help="timeline=剪辑时间线表，board=分镜表")
